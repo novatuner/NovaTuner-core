@@ -1,0 +1,86 @@
+name: Build Rust JNI (arm64-v8a)
+
+on:
+  workflow_dispatch:
+    inputs:
+      android_api:
+        description: "Android min/target API level untuk NDK clang"
+        required: false
+        default: "26"
+  push:
+    paths:
+      - "rust_core/**"
+      - ".github/workflows/build-rust-jni.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-arm64:
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_API: ${{ github.event.inputs.android_api || '26' }}
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup Android NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "ndk;27.2.12479018"
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust_core
+          key: arm64-v8a-${{ env.ANDROID_API }}
+
+      - name: Configure NDK linker & build libnovatuner_core.so
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_ROOT="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_ROOT" ] && [ -d "${ANDROID_HOME:-}/ndk" ]; then
+            NDK_ROOT="$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)"
+          fi
+          test -n "$NDK_ROOT" && test -d "$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          LLVM_BIN="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          TARGET="aarch64-linux-android"
+          LINKER="$LLVM_BIN/${TARGET}${ANDROID_API}-clang"
+          test -x "$LINKER" || LINKER="$LLVM_BIN/clang"
+
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LINKER"
+          export CC_aarch64_linux_android="$LINKER"
+          export AR_aarch64_linux_android="$LLVM_BIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+
+          cd rust_core
+          cargo build --release --target "$TARGET"
+
+          OUT_DIR="../artifacts/jniLibs/arm64-v8a"
+          mkdir -p "$OUT_DIR"
+          cp "target/$TARGET/release/libnovatuner_core.so" "$OUT_DIR/libnovatuner_core.so"
+
+      - name: Verify exported JNI symbol
+        shell: bash
+        run: |
+          set -euo pipefail
+          SO_PATH="artifacts/jniLibs/arm64-v8a/libnovatuner_core.so"
+          file "$SO_PATH"
+          nm -D --defined-only "$SO_PATH" | grep -q "Java_com_novatuner_NativeBridge_normalizeCommandNative"
+          echo "JNI symbol verified."
+
+      - name: Upload libnovatuner_core.so artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: novatuner-jni-arm64-v8a
+          path: artifacts/jniLibs/arm64-v8a/libnovatuner_core.so
+          retention-days: 30
